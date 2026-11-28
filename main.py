@@ -689,8 +689,11 @@ app.include_router(paiements_router)
 init_compte(db)
 app.include_router(compte_router)
 # Rappels d'entretien toutes les 5 min (indépendant du scraping).
-# Les versions récentes de FastAPI n'ont plus add_event_handler : on passe par le lifespan.
-app.router.lifespan_context = recrutement_lifespan
+# ⚠️ Le branchement du lifespan a été déplacé TOUT EN BAS de ce fichier :
+# `recrutement_lifespan` y est combiné avec le planificateur (scraping,
+# notifications, expiration, nettoyage). Ne pas réactiver la ligne ci-dessous,
+# elle écraserait le planificateur.
+# app.router.lifespan_context = recrutement_lifespan
 
 
 @app.post("/apply")
@@ -1641,6 +1644,51 @@ def delete_notifications_for_opportunity(opportunity_id):
 
 
 
+# --- Dates : un seul lecteur pour les deux mondes --------------------------
+# Les scrapers écrivent date_end / date_start (snake_case, souvent du texte),
+# l'app entreprise écrit dateEnd / dateStart (camelCase, Timestamp Firestore).
+# Ces deux helpers lisent les deux sans jamais planter.
+
+_OPEN_WORDS = {"permanent", "ouvert", "à venir", "a venir", "en cours", "tbd", "non spécifié", "non specifie", ""}
+
+
+def mixed_end_date(data: dict):
+    """Date de clôture, quelle que soit la convention de nommage."""
+    for key in ("date_end", "dateEnd", "dateCloture", "date_limite"):
+        value = data.get(key)
+        if value not in (None, ""):
+            return value
+    for key in ("date_start", "dateStart", "dateOuverture"):
+        value = data.get(key)
+        if value not in (None, ""):
+            return value
+    return None
+
+
+def parse_any_date(value):
+    """Renvoie un datetime.date, ou None si la valeur n'est pas une vraie date."""
+    if value is None:
+        return None
+    # Timestamp Firestore / datetime / date
+    if isinstance(value, datetime):
+        return value.date()
+    if isinstance(value, date):
+        return value
+    text = str(value).strip()
+    if text.lower() in _OPEN_WORDS:
+        return None
+    for fmt in ("%Y-%m-%d", "%d-%m-%Y", "%d/%m/%Y", "%Y/%m/%d"):
+        try:
+            return datetime.strptime(text, fmt).date()
+        except ValueError:
+            continue
+    # Format ISO complet (ex. 2026-03-01T00:00:00Z)
+    try:
+        return datetime.fromisoformat(text.replace("Z", "+00:00")).date()
+    except ValueError:
+        return None
+
+
 def check_expired_opportunities_and_notify():
     """
     Vérifie les offres expirées, change leur statut et notifie l'entreprise.
@@ -1648,55 +1696,77 @@ def check_expired_opportunities_and_notify():
     """
     now = datetime.utcnow().date()
     processed_count = 0
-    
-    # On cherche les offres qui ne sont PAS encore marquées 'expired'
-    docs = db.collection("opportunities").where("status", "!=", "expired").stream()
+
+    # ⚠️ On ne filtre PLUS avec .where("status", "!=", "expired") :
+    # Firestore exclut de ce type de requête tous les documents qui n'ont pas
+    # le champ "status" — c'est-à-dire justement les annonces des entreprises.
+    # On lit tout et on filtre en Python.
+    docs = db.collection("opportunities").stream()
 
     for doc in docs:
-        data = doc.to_dict()
+        data = doc.to_dict() or {}
         opp_id = doc.id
-        
-        # Récupération de la date
-        date_str = data.get("date_end") or data.get("date_start")
-        if not date_str: continue
 
-        opp_date = None
+        # Déjà traitée lors d'un passage précédent
+        if data.get("status") == "expired":
+            continue
+
+        opp_date = parse_any_date(mixed_end_date(data))
+        if opp_date is None:
+            continue
+
+        # Une annonce qui ferme aujourd'hui reste valable toute la journée :
+        # même règle que côté application Flutter.
+        if opp_date >= now:
+            continue
+
+        company_uid = data.get("postedBy")
+        already_notified = data.get("expirationNotified") is True
+
+        # 1. Marquage du document (ne supprime jamais l'annonce)
         try:
-             if isinstance(date_str, datetime):
-                opp_date = date_str.date()
-             else:
-                for fmt in ["%Y-%m-%d", "%d-%m-%Y", "%d/%m/%Y", "%Y/%m/%d"]:
-                    try:
-                        clean_date = str(date_str).strip()
-                        opp_date = datetime.strptime(clean_date, fmt).date()
-                        break
-                    except ValueError: continue
-        except: continue
-
-        if opp_date and opp_date < now:
-            
-            # 1. Vérifier si c'est une offre Entreprise (qui a un postedBy)
-            company_uid = data.get('postedBy')
-            
-            # 2. Mise à jour Firestore : On marque comme expiré
             db.collection("opportunities").document(opp_id).update({
                 "status": "expired",
-                "expirationNotified": True # Marqueur pour ne pas re-notifier
+                "expirationNotified": True,
+                "expiredAt": firestore.SERVER_TIMESTAMP,
             })
+        except Exception as e:
+            print(f"⚠️ Impossible de marquer {opp_id} comme expirée : {e}")
+            continue
 
-            # 3. Si c'est une entreprise, on envoie le PUSH
-            if company_uid and data.get('expirationNotified') != True:
+        # 2. Notification de l'entreprise propriétaire (une seule fois)
+        if company_uid and not already_notified:
+            title = "Annonce expirée ⏳"
+            body = f"Votre annonce « {data.get('title', 'Sans titre')} » est arrivée à échéance."
+
+            # a. Trace dans la cloche de l'app entreprise
+            try:
+                db.collection("users").document(str(company_uid)).collection("notifications").add({
+                    "title": title,
+                    "message": body,
+                    "createdAt": firestore.SERVER_TIMESTAMP,
+                    "isRead": False,
+                    "type": "expiration",
+                    "opportunityId": str(opp_id),
+                })
+            except Exception as e:
+                print(f"⚠️ Notification Firestore non enregistrée pour {company_uid} : {e}")
+
+            # b. Push
+            try:
                 send_push_to_user(
-                    user_id=company_uid,
-                    title="Annonce Expirée ⏳",
-                    body=f"Votre annonce '{data.get('title')}' est arrivée à échéance.",
-                    # 👇 CORRECTION ICI : On ne garde qu'un seul "data" avec la bonne route Entreprise
-                    data={"type": "expiration", "opp_id": opp_id, "screen": "/notifEntreprise"}
+                    user_id=str(company_uid),
+                    title=title,
+                    body=body,
+                    data={"type": "expiration", "opp_id": str(opp_id), "screen": "/notifEntreprise"},
                 )
-                print(f"🔔 Notif expiration envoyée à {company_uid}")
-            
-            processed_count += 1
+                print(f"🔔 Notif expiration envoyée à {company_uid} pour {opp_id}")
+            except Exception as e:
+                print(f"⚠️ Push expiration non envoyé à {company_uid} : {e}")
 
+        processed_count += 1
+
+    print(f"⏳ Annonces expirées traitées : {processed_count}")
     return processed_count
     
 
@@ -5919,35 +5989,9 @@ def run_all_scrapers():
     print(f"🎉 Bilan final du scraping : {added} ajoutés, {updated} mis à jour, {deleted_count} supprimés sur {len(ops)} trouvés.")
 
 
-# --- CONFIGURATION DU CRON (PLANIFICATEUR) ---
-@asynccontextmanager
-async def lifespan(app: FastAPI):
-    print("Démarrage du serveur et du planificateur de tâches...")
-
-     # 👇 AJOUT TEMPORAIRE : On lance le nettoyage au démarrage
-    #delete_all_linkedin_jobs_from_db()
-    # 👆 Tu pourras retirer cette ligne lors de ton prochain déploiement
-    
-    scheduler = BackgroundScheduler()
-    
-    # 🔥 L'ASTUCE EST ICI : On planifie toutes les 12 heures, 
-    # MAIS on utilise next_run_time pour lui dire "Fais le premier tour MAINTENANT, en arrière-plan"
-    scheduler.add_job(
-        run_all_scrapers, 
-        'interval', 
-        hours=12, 
-        next_run_time=datetime.now()
-    )
-    
-    scheduler.start()
-    
-    # On a SUPPRIMÉ l'appel direct à run_all_scrapers() ici !
-    
-    yield # FastAPI s'allume instantanément (Render est content et valide le déploiement !)
-    
-    # À l'arrêt du serveur
-    print("Arrêt du planificateur...")
-    scheduler.shutdown()
+# --- (Ancien planificateur en double supprimé : il était défini deux fois et
+#      aucune des deux versions n'était réellement branchée sur l'application.
+#      Le planificateur unique se trouve tout en bas de ce fichier.) ---
 
 
 
@@ -5964,6 +6008,13 @@ def delete_expired_opportunities():
     for doc in all_docs:
         data = doc.to_dict()
         try:
+            # 🛡️ Les annonces publiées par une entreprise ne sont JAMAIS supprimées :
+            # elles sont payantes et leurs candidatures, statistiques et discussions
+            # y font référence. Elles sont seulement marquées "expired" par
+            # check_expired_opportunities_and_notify().
+            if data.get("postedBy") or str(data.get("source", "")).strip().lower() == "entreprise":
+                continue
+
             # Priorité à date_end, sinon date_start
             date_str = data.get("date_end") or data.get("date_start")
             if not date_str:
@@ -6053,46 +6104,92 @@ def delete_devpost_and_kaggle_from_db():
 
 
 
-# --- CONFIGURATION DU LIFESPAN FINAL ---
+# =============================================================================
+#  LIFESPAN FINAL — planificateur + module recrutement
+#
+#  ⚠️ Avant, `app.router.lifespan_context = recrutement_lifespan` (plus haut dans
+#  ce fichier) écrasait tout : le planificateur n'était JAMAIS démarré. Scraping,
+#  notifications et nettoyage ne tournaient que par appel manuel des routes.
+#  On compose donc les deux ici, et on branche le tout à la fin du fichier.
+#
+#  Pour couper le planificateur sans toucher au code (dépannage Render) :
+#  variable d'environnement ENABLE_SCHEDULER=0
+# =============================================================================
+ENABLE_SCHEDULER = os.getenv("ENABLE_SCHEDULER", "1").strip() not in ("0", "false", "False")
+
+
 @asynccontextmanager
 async def lifespan(app: FastAPI):
-    print("🚀 Démarrage du serveur et du planificateur...")
-    
-    # On s'assure d'utiliser le bon format de date pour le scheduler
-    now = datetime.now()
-    
-    scheduler = BackgroundScheduler()
-    
-    # 1. SCRAPING : Toutes les 12 heures
-    scheduler.add_job(
-        run_all_scrapers, 
-        'interval', 
-        hours=12, 
-        next_run_time=now
-    )
-    
-    # 2. NOTIFICATIONS : Toutes les 2 minutes
-    scheduler.add_job(
-        notify_new_opportunities, 
-        'interval', 
-        minutes=2,
-        next_run_time=now
-    )
-    
-    # 3. NETTOYAGE : Toutes les 24 heures
-    scheduler.add_job(
-        delete_expired_opportunities, 
-        'interval', 
-        hours=24,
-        next_run_time=now
-    )
+    scheduler = None
 
-    scheduler.start()
-    
-    yield # Le serveur est "UP" pour Render
-    
-    print("🛑 Arrêt du planificateur...")
-    scheduler.shutdown()
+    if ENABLE_SCHEDULER:
+        print("🚀 Démarrage du planificateur...")
+        now = datetime.now()
+        scheduler = BackgroundScheduler()
+
+        # 1. SCRAPING : toutes les 12 h.
+        #    Premier passage 5 min après le démarrage : Render doit d'abord
+        #    valider le déploiement, et les scrapers Selenium/Playwright sont lourds.
+        scheduler.add_job(
+            run_all_scrapers,
+            'interval',
+            hours=12,
+            next_run_time=now + timedelta(minutes=5),
+            max_instances=1,
+            coalesce=True,
+            id="scraping",
+        )
+
+        # 2. NOTIFICATIONS des nouvelles opportunités : toutes les 2 min
+        scheduler.add_job(
+            notify_new_opportunities,
+            'interval',
+            minutes=2,
+            next_run_time=now + timedelta(seconds=30),
+            max_instances=1,
+            coalesce=True,
+            id="notifications",
+        )
+
+        # 3. EXPIRATION : toutes les 6 h — marque les annonces échues et
+        #    prévient l'entreprise propriétaire (sans jamais rien supprimer).
+        scheduler.add_job(
+            check_expired_opportunities_and_notify,
+            'interval',
+            hours=6,
+            next_run_time=now + timedelta(minutes=2),
+            max_instances=1,
+            coalesce=True,
+            id="expiration",
+        )
+
+        # 4. NETTOYAGE physique des offres scrapées périmées : toutes les 24 h
+        #    (les annonces d'entreprise en sont exclues)
+        scheduler.add_job(
+            delete_expired_opportunities,
+            'interval',
+            hours=24,
+            next_run_time=now + timedelta(minutes=10),
+            max_instances=1,
+            coalesce=True,
+            id="nettoyage",
+        )
+
+        scheduler.start()
+        print("✅ Planificateur démarré (scraping 12 h · notifs 2 min · expiration 6 h · nettoyage 24 h)")
+    else:
+        print("⏸️ Planificateur désactivé (ENABLE_SCHEDULER=0)")
+
+    try:
+        # Le module recrutement garde son propre cycle de vie (rappels d'entretien)
+        async with recrutement_lifespan(app):
+            yield
+    finally:
+        if scheduler is not None:
+            print("🛑 Arrêt du planificateur...")
+            scheduler.shutdown(wait=False)
+
+
 
 
 
@@ -6134,3 +6231,11 @@ def scrape_opportunities_endpoint(background_tasks: BackgroundTasks):
 @app.api_route("/", methods=["GET", "HEAD"])
 def home():
     return {"status": "Marabot est réveillé et en pleine forme !"}
+
+
+# =============================================================================
+# 🔌 BRANCHEMENT DU LIFESPAN — à garder à la toute fin du fichier.
+#    `lifespan` combine le planificateur et le module recrutement.
+#    Sans cette ligne, aucune tâche planifiée ne démarre.
+# =============================================================================
+app.router.lifespan_context = lifespan
