@@ -2330,27 +2330,27 @@ def scrape_sociumjob():
 
 
 # ---------- ROUTE DE TEST INDIVIDUEL ----------
-# @app.get("/test-socium")
-# def test_scrape_sociumjob_only():
-#     print("🚀 Lancement du test unitaire pour SociumJob...")
+@app.get("/test-socium")
+def test_scrape_sociumjob_only():
+     print("🚀 Lancement du test unitaire pour SociumJob...")
     
-#     try:
-#         # 1. On lance uniquement notre nouveau scraper
-#         ops = scrape_sociumjob()
+     try:
+         # 1. On lance uniquement notre nouveau scraper
+         ops = scrape_sociumjob()
         
-#         # 2. On renvoie les données récupérées pour inspection visuelle
-#         return {
-#             "message": "Test SociumJob terminé",
-#             "total_trouve": len(ops),
-#             "donnees": ops # Tu verras exactement la structure des offres ici
-#         }
+         # 2. On renvoie les données récupérées pour inspection visuelle
+         return {
+             "message": "Test SociumJob terminé",
+             "total_trouve": len(ops),
+             "donnees": ops # Tu verras exactement la structure des offres ici
+         }
         
-#     except Exception as e:
-#         print(f"❌ Erreur lors du test : {e}")
-#         return {
-#             "message": "Erreur lors du scraping",
-#             "erreur": str(e)
-#         }
+     except Exception as e:
+         print(f"❌ Erreur lors du test : {e}")
+         return {
+             "message": "Erreur lors du scraping",
+             "erreur": str(e)
+         }
 
 
 
