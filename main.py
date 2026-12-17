@@ -1321,7 +1321,20 @@ def get_driver():
     chrome_options.add_argument("--no-sandbox")
     chrome_options.add_argument("--disable-dev-shm-usage")
     chrome_options.add_argument("--disable-gpu")
-    chrome_options.add_argument("--window-size=1920,1080")
+    chrome_options.add_argument("--window-size=1280,900")
+
+    # --- 1 bis. Économie de mémoire : Render gratuit = 512 Mo pour TOUT le serveur.
+    #     Sans ça, un Chrome de plus fait redémarrer l'instance (et tout le scraping est perdu).
+    chrome_options.add_argument("--blink-settings=imagesEnabled=false")
+    chrome_options.add_argument("--disable-extensions")
+    chrome_options.add_argument("--disable-background-networking")
+    chrome_options.add_argument("--disable-default-apps")
+    chrome_options.add_argument("--disable-sync")
+    chrome_options.add_argument("--mute-audio")
+    chrome_options.add_argument("--no-first-run")
+    chrome_options.add_argument("--renderer-process-limit=1")
+    chrome_options.add_argument("--disable-features=Translate,MediaRouter,OptimizationHints")
+    chrome_options.add_argument("--js-flags=--max-old-space-size=256")
     
     # --- 2. Blindage anti-bots (Masquage de Selenium) ---
     chrome_options.add_experimental_option("excludeSwitches", ["enable-automation"])
@@ -2476,6 +2489,32 @@ def test_scrape_sociumjob_only():
     except Exception as e:
         print(f"❌ Erreur lors du test : {e}")
         return {"message": "Erreur lors du scraping", "erreur": str(e)}
+
+
+# ---------- ROUTE MANUELLE : scrape ET enregistre dans la base ----------
+@app.get("/scrape/socium")
+def trigger_socium_scrape():
+    """Comme /test-socium, mais les offres sont enregistrées dans Firestore
+    (elles apparaissent alors dans l'app)."""
+    if not SCRAPE_LOCK.acquire(blocking=False):
+        return {
+            "message": "Un scraping est déjà en cours, réessaie quand il sera fini (voir /scrape/status).",
+            "scraper_en_cours": scrape_status.get("scraper"),
+        }
+    try:
+        scrape_status.update(en_cours=True, scraper="scrape_sociumjob", debut=datetime.now().isoformat(timespec="seconds"))
+        ops = scrape_sociumjob()
+        added, updated = save_opportunities(ops, "SociumJob")
+        return {
+            "message": "SociumJob scrapé et enregistré",
+            "total_trouve": len(ops),
+            "ajoutes": added,
+            "mis_a_jour": updated,
+            "erreur": socium_last_error,
+        }
+    finally:
+        scrape_status.update(en_cours=False, scraper=None)
+        SCRAPE_LOCK.release()
 
 
 # ---------- DIAGNOSTIC : que voit vraiment le serveur ? ----------
@@ -4366,10 +4405,6 @@ def scrape_projob_ivoire():
 
         # 4. DEBUG : SAUVEGARDE DU HTML
         # C'est crucial : ouvre ce fichier pour voir si tu vois les offres ou une pub !
-        with open("projob_debug.html", "w", encoding="utf-8") as f:
-            f.write(driver.page_source)
-        print("📁 HTML sauvegardé sous 'projob_debug.html'.")
-
         soup = BeautifulSoup(driver.page_source, "html.parser")
 
         # 5. SÉLECTEUR ÉLARGI
@@ -4690,6 +4725,16 @@ def analyze_social_post_with_gemini(text_content, source_name, platform="Réseau
 
 
 
+def _apify_dataset_id(run):
+    """apify-client ≥ 2 renvoie un objet Run (attribut default_dataset_id),
+    les anciennes versions un dict (clé defaultDatasetId)."""
+    if run is None:
+        raise RuntimeError("Apify n'a renvoyé aucun run")
+    if isinstance(run, dict):
+        return run.get("defaultDatasetId") or run.get("default_dataset_id")
+    return getattr(run, "default_dataset_id", None) or getattr(run, "defaultDatasetId", None)
+
+
 # --- 2. FONCTION DE SCRAPING FACEBOOK (inchangée, juste nettoyée) ---
 def scrape_facebook_pages():
     # ⚠️ Ton Token Apify (Garde le tien)
@@ -4704,6 +4749,11 @@ def scrape_facebook_pages():
         {"url": "https://www.facebook.com/fonctionpublique.ci"},
     ]
 
+    # ⏸️ Sans Gemini, tous les posts seraient ignorés : on ne dépense pas de crédits Apify pour rien.
+    if not gemini_is_on():
+        print("⏭️ Facebook ignoré : Gemini est désactivé (aucun tri possible des posts).")
+        return []
+
     print("🔵 Démarrage du scraping Facebook via APIFY...")
     items = []
     
@@ -4714,7 +4764,7 @@ def scrape_facebook_pages():
         # Lancement (peut prendre quelques secondes)
         run = client.actor("apify/facebook-posts-scraper").call(run_input=run_input)
         
-        dataset = client.dataset(run["defaultDatasetId"])
+        dataset = client.dataset(_apify_dataset_id(run))
         items_list = list(dataset.iterate_items())
         print(f"   📦 {len(items_list)} posts FB récupérés.")
 
@@ -4792,7 +4842,7 @@ def scrape_linkedin_jobs():
         # Lancement de l'Actor
         run = client.actor(ACTOR_ID).call(run_input=run_input)
         
-        dataset = client.dataset(run["defaultDatasetId"])
+        dataset = client.dataset(_apify_dataset_id(run))
         items_list = list(dataset.iterate_items())
         print(f"   📦 {len(items_list)} jobs LinkedIn récupérés.")
 
@@ -6050,62 +6100,18 @@ async def chat_with_marabot(chat_req: ChatMessage):
 
 
 # ---------- ROUTE SCRAP ----------
-def run_all_scrapers():
-    """Cette fonction va tourner en arrière-plan sans bloquer le serveur."""
-    print("🚀 Début du scraping en arrière-plan...")
-    
-    scrapers = [
-        scrape_agence_emploi_jeunes,
-        scrape_rmo_jobcenter,
-        scrape_emploi_ci,
-        #scrape_linkedin_jobs,
-        scrape_orange_jobs,
-        scrape_faci,
-        scrape_ens,
-        scrape_cafop,
-        scrape_facebook_pages,
-        scrape_ena_directs,
-        scrape_infas,
-        scrape_minef_concours,
-        #scrape_devpost_hackathons,
-        scrape_novojob,
-        scrape_daad_scholarship,
-        scrape_educarriere,
-        scrape_educarriere_formations,
-        #scrape_kaggle_competitions,
-        scrape_option_carriere,
-        scrape_projob_ivoire,
-        scrape_sociumjob,
-        scrape_inphb,
-        scrape_disasterready,
-        scrape_opportunity_desk,
-        scrape_african_union_jobs,
-    ]
-
-    ops = []
-    for scraper in scrapers:
-        try:
-            # On exécute le scraper et on ajoute les résultats à la liste globale
-            result = scraper()
-            if result:
-                ops += result
+# Un seul scraping à la fois sur tout le serveur (planificateur, /scrape, /scrape/socium).
+# Deux passages en parallèle = deux Chrome = mémoire dépassée = Render redémarre l'instance.
+SCRAPE_LOCK = threading.Lock()
+scrape_status = {"en_cours": False, "scraper": None, "debut": None, "dernier_bilan": None}
 
 
-                # 👇 AJOUTE UNE PAUSE ICI
-            print(f"✅ Scraper terminé, pause de sécurité avant le suivant...")
-            import time
-            time.sleep(10) # 10 secondes de repos entre deux sites
-
-
-        except Exception as e:
-            # Si un scraper plante, on log l'erreur mais on continue avec les autres
-            print(f"❌ Erreur dans {scraper.__name__ if hasattr(scraper, '__name__') else 'un scraper'}: {e}")
-            continue
-
+def save_opportunities(ops, label=""):
+    """Enregistre une liste d'opportunités dans Firestore (ajout ou mise à jour)
+    et notifie les utilisateurs pour les nouvelles. Renvoie (ajoutés, mis_a_jour)."""
     added, updated = 0, 0
-    for opp in ops:
+    for opp in ops or []:
         try:
-            # On vérifie que le scraper a bien renvoyé un ID
             if not opp.get("id"):
                 print(f"⚠️ Opportunité ignorée car pas d'ID : {opp.get('title', 'Sans titre')}")
                 continue
@@ -6114,47 +6120,120 @@ def run_all_scrapers():
             doc = doc_ref.get()
 
             opp_to_write = dict(opp)
-            opp_to_write["createdAt"] = firestore.SERVER_TIMESTAMP
-
             if "seenBy" not in opp_to_write:
                 opp_to_write["seenBy"] = []
 
             if doc.exists:
+                # On garde la date de création d'origine : sinon une vieille offre
+                # remonterait en tête de liste à chaque passage.
+                opp_to_write.pop("isNew", None)
+                opp_to_write.pop("notified", None)
+                if not (doc.to_dict() or {}).get("createdAt"):
+                    opp_to_write["createdAt"] = firestore.SERVER_TIMESTAMP
                 doc_ref.set(opp_to_write, merge=True)
                 updated += 1
             else:
+                opp_to_write["createdAt"] = firestore.SERVER_TIMESTAMP
                 opp_to_write["isNew"] = True
                 opp_to_write["notified"] = False
                 doc_ref.set(opp_to_write)
                 added += 1
 
-                # 👇 C'EST EXACTEMENT ICI QU'ON MET À JOUR L'APPEL 👇
                 try:
                     notify_users_by_interest(
-                        opportunity_id=str(opp["id"]), 
-                        opportunity_title=opp.get("title", "Nouvelle opportunité"), 
+                        opportunity_id=str(opp["id"]),
+                        opportunity_title=opp.get("title", "Nouvelle opportunité"),
                         category=opp.get("category", "Général"),
-                        source=opp.get("source", ""),       # 👈 AJOUT DE LA SOURCE POUR L'EXCEPTION KAGGLE
-                        date_end=opp.get("date_end", None)  # 👈 AJOUT DE LA DATE DE FIN POUR LE FILTRE D'EXPIRATION
+                        source=opp.get("source", ""),
+                        date_end=opp.get("date_end", None),
                     )
                 except Exception as notif_error:
                     print(f"⚠️ Erreur lors de l'envoi des notifs ciblées pour {opp['id']}: {notif_error}")
-                # 👆 FIN DE L'AJOUT 👆
 
         except Exception as e:
             print(f"⚠️ Firestore error for opp {opp.get('id', 'inconnu')}: {e}")
             continue
 
-    # 🧹 --- NETTOYAGE DES OPPORTUNITÉS EXPIRÉES --- 🧹
-    deleted_count = 0
-    try:
-        print("🧹 Lancement du nettoyage des opportunités expirées...")
-        deleted_count = delete_expired_opportunities()
-        print(f"✅ Nettoyage terminé : {deleted_count} opportunités supprimées.")
-    except Exception as e:
-        print(f"❌ Erreur lors de la suppression des opportunités expirées : {e}")
+    if label:
+        print(f"💾 {label} : {added} ajoutés, {updated} mis à jour (sur {len(ops or [])}).")
+    return added, updated
 
-    print(f"🎉 Bilan final du scraping : {added} ajoutés, {updated} mis à jour, {deleted_count} supprimés sur {len(ops)} trouvés.")
+
+def run_all_scrapers():
+    """Tourne en arrière-plan. Chaque site est enregistré dans Firestore dès qu'il est fini :
+    si Render redémarre au milieu, ce qui a déjà été récupéré n'est plus perdu."""
+    if not SCRAPE_LOCK.acquire(blocking=False):
+        print(f"⏭️ Scraping déjà en cours ({scrape_status.get('scraper')}), nouveau lancement ignoré.")
+        return
+
+    import time
+    try:
+        scrape_status.update(en_cours=True, scraper=None, debut=datetime.now().isoformat(timespec="seconds"))
+        print("🚀 Début du scraping en arrière-plan...")
+
+        # Ordre : d'abord les sites légers (requêtes HTTP), puis ceux qui ouvrent Chrome.
+        # SociumJob passe en tête des Selenium : c'est le plus fourni et il est fiable.
+        # ProJob, le plus gourmand en mémoire, passe en dernier.
+        scrapers = [
+            # --- Légers (HTTP) ---
+            scrape_agence_emploi_jeunes,
+            scrape_rmo_jobcenter,
+            scrape_emploi_ci,
+            scrape_orange_jobs,
+            scrape_faci,
+            scrape_ens,
+            scrape_cafop,
+            scrape_ena_directs,
+            scrape_infas,
+            scrape_minef_concours,
+            scrape_daad_scholarship,
+            scrape_educarriere,
+            scrape_educarriere_formations,
+            scrape_option_carriere,
+            scrape_inphb,
+            scrape_disasterready,
+            scrape_opportunity_desk,
+            scrape_african_union_jobs,
+            scrape_facebook_pages,      # ignoré tant que Gemini est désactivé
+            #scrape_linkedin_jobs,
+            #scrape_devpost_hackathons,
+            #scrape_kaggle_competitions,
+            # --- Lourds (Chrome / Selenium) ---
+            scrape_sociumjob,
+            scrape_novojob,
+            scrape_projob_ivoire,
+        ]
+
+        total_found, total_added, total_updated = 0, 0, 0
+        for scraper in scrapers:
+            name = getattr(scraper, "__name__", "scraper")
+            scrape_status["scraper"] = name
+            t0 = time.time()
+            try:
+                result = scraper() or []
+                added, updated = save_opportunities(result)
+                total_found += len(result)
+                total_added += added
+                total_updated += updated
+                print(f"✅ {name} : {len(result)} trouvées · {added} ajoutées · {updated} mises à jour ({time.time() - t0:.0f} s). Pause...")
+            except Exception as e:
+                print(f"❌ Erreur dans {name}: {e}")
+            time.sleep(10)  # repos entre deux sites
+
+        # 🧹 --- NETTOYAGE DES OPPORTUNITÉS EXPIRÉES --- 🧹
+        deleted_count = 0
+        try:
+            print("🧹 Lancement du nettoyage des opportunités expirées...")
+            deleted_count = delete_expired_opportunities()
+        except Exception as e:
+            print(f"❌ Erreur lors de la suppression des opportunités expirées : {e}")
+
+        bilan = f"{total_added} ajoutés, {total_updated} mis à jour, {deleted_count} supprimés sur {total_found} trouvés"
+        scrape_status["dernier_bilan"] = f"{datetime.now().isoformat(timespec='seconds')} · {bilan}"
+        print(f"🎉 Bilan final du scraping : {bilan}.")
+    finally:
+        scrape_status.update(en_cours=False, scraper=None)
+        SCRAPE_LOCK.release()
 
 
 # --- (Ancien planificateur en double supprimé : il était défini deux fois et
@@ -6381,19 +6460,24 @@ async def lifespan(app: FastAPI):
 
 @app.get("/scrape")
 def scrape_opportunities_endpoint(background_tasks: BackgroundTasks):
-    """
-    Cette route répond immédiatement au client et lance le travail lourd en tâche de fond.
-    """
-    # Ajoute la fonction de scraping à la file d'attente
+    """Lance tous les scrapers en tâche de fond et répond tout de suite."""
+    if scrape_status["en_cours"]:
+        return {
+            "message": "Un scraping est déjà en cours, inutile de le relancer.",
+            "scraper_en_cours": scrape_status["scraper"],
+            "depuis": scrape_status["debut"],
+        }
     background_tasks.add_task(run_all_scrapers)
-    
-    # Répond tout de suite sans faire attendre
     return {
         "message": "Le scraping a été lancé avec succès en arrière-plan !",
-        "info": "Consultez les logs du serveur pour voir l'avancement et le bilan final."
+        "info": "Suis l'avancement sur /scrape/status ou dans les logs Render.",
     }
 
 
+@app.get("/scrape/status")
+def scrape_status_endpoint():
+    """Dit si un scraping tourne, sur quel site il en est, et le bilan du dernier passage."""
+    return scrape_status
 
 
 @app.api_route("/", methods=["GET", "HEAD"])
