@@ -118,6 +118,33 @@ GEMINI_API_KEY = os.getenv("GEMINI_API_KEY")
 # Plus besoin d'URL compliquée avec "v1beta", le SDK s'occupe de tout proprement.
 client = genai.Client(api_key=GEMINI_API_KEY)
 
+# ⏸️ INTERRUPTEUR GEMINI
+# Désactivé par défaut (crédits épuisés). Pour le réactiver plus tard, sans toucher
+# au code : sur Render, ajoute la variable GEMINI_ENABLED = 1, puis redémarre.
+# Quand il est désactivé, aucun appel n'est fait : les scrapers utilisent un résumé
+# simple et terminent normalement.
+GEMINI_ENABLED = os.getenv("GEMINI_ENABLED", "0").strip() == "1"
+
+
+def gemini_is_on():
+    return GEMINI_ENABLED
+
+
+def gemini_check_quota_error(error):
+    """Si Google répond « crédits épuisés » ou « quota dépassé », on coupe Gemini
+    jusqu'au prochain redémarrage pour ne pas bloquer les scrapers."""
+    global GEMINI_ENABLED
+    text = str(error)
+    if "RESOURCE_EXHAUSTED" in text or "402" in text or "429" in text:
+        if GEMINI_ENABLED:
+            print("⏸️ Gemini coupé jusqu'au prochain redémarrage (crédits ou quota épuisés).")
+        GEMINI_ENABLED = False
+        return True
+    return False
+
+
+print(f"🤖 Gemini : {'activé' if GEMINI_ENABLED else 'désactivé (GEMINI_ENABLED != 1)'}")
+
 
 
 # Modèle mis à jour vers 2.0-flash (celui qui est dispo sur ta clé)
@@ -398,8 +425,14 @@ Tu dois OBLIGATOIREMENT renvoyer la réponse sous la forme d'un objet JSON valid
     "job_theme": "Si la catégorie est 'Emplois' ou 'Formations', choisis STRICTEMENT la valeur la plus proche parmi : 'tech', 'sante', 'vente', 'bureau', 'terrain'. Si la description ne correspond à aucun de ces thèmes ou s'il s'agit d'une autre catégorie (comme Concours, Bourses, etc.), mets null sans guillemets."
 }}"""
 
+    # ⏸️ Gemini désactivé : résumé simple, sans aucun appel réseau
+    if not gemini_is_on():
+        return _opportunity_fallback(title, category, source, description)
+
     # 🛡️ Système anti-503 / 429 : On tente l'appel jusqu'à 3 fois maximum
     for tentative in range(3):
+        if not gemini_is_on():
+            break
         try:
             # Appel via le nouveau client officiel
             response = client.models.generate_content(
@@ -418,15 +451,25 @@ Tu dois OBLIGATOIREMENT renvoyer la réponse sous la forme d'un objet JSON valid
 
         except Exception as e:
             print(f"⚠️ Tentative {tentative + 1}/3 échouée pour Gemini. Erreur : {e}")
+            if gemini_check_quota_error(e):
+                break
             if tentative < 2:
                 time.sleep(2)  # Petite pause de 2 secondes avant de retenter
             else:
                 final_error = e
 
-    # 🔥 FALLBACK GENERAL : Si après 3 essais le serveur Google refuse de répondre
-    print("❌ Échec définitif de Gemini après 3 tentatives. Application du fallback de sécurité.")
+    # 🔥 FALLBACK GENERAL : Si le serveur Google refuse de répondre
+    print("❌ Gemini indisponible. Application du fallback de sécurité.")
+    return _opportunity_fallback(title, category, source, description)
+
+
+def _opportunity_fallback(title, category, source, description=""):
+    """Résumé sans IA : on garde la description du scraper quand elle est utile."""
+    summary = (description or "").strip()
+    if len(summary) < 20:
+        summary = f"L'opportunité « {title} » publiée par {source} est actuellement disponible dans la catégorie {category}."
     return {
-        "summary": f"L'opportunité pour '{title}' publiée par {source} est actuellement disponible dans la catégorie {category}.",
+        "summary": summary[:400],
         "company_name": "Non spécifié",
         "exact_location": "Non spécifié",
         "required_skills": [],
@@ -462,6 +505,10 @@ def extract_opportunity_from_email_with_gemini(email_text):
     
     Renvoie UNIQUEMENT le code JSON, sans markdown ni texte autour.
     """
+
+    # ⏸️ Gemini désactivé (et l'ancienne GEMINI_API_URL n'existe plus) : on ne traite pas l'e-mail
+    if not gemini_is_on():
+        return None
 
     headers = {"Content-Type": "application/json"}
     data = {
@@ -4429,6 +4476,9 @@ def send_notification_to_topic(topic, title, body):
 
 
 def analyze_facebook_post_with_gemini(text, source_name):
+    # ⏸️ Gemini désactivé : sans IA, impossible de trier les posts → on les ignore
+    if not gemini_is_on():
+        return {"is_valid": False}
     # ⚠️ TA CLÉ API
     GOOGLE_API_KEY = os.getenv("GEMINI_API_KEY")
     genai.configure(api_key=GOOGLE_API_KEY)
@@ -4519,8 +4569,14 @@ def analyze_social_post_with_gemini(text_content, source_name, platform="Réseau
     {{ "is_valid": false }}
     """
 
+    # ⏸️ Gemini désactivé : sans IA, impossible de trier les posts → on les ignore
+    if not gemini_is_on():
+        return {"is_valid": False}
+
     # 2. Exécution des appels avec mécanisme anti-surcharges / pannes
     for tentative in range(3):
+        if not gemini_is_on():
+            break
         try:
             # Appel via le nouveau client global
             response = client.models.generate_content(
@@ -4544,6 +4600,8 @@ def analyze_social_post_with_gemini(text_content, source_name, platform="Réseau
 
         except Exception as e:
             print(f"⚠️ Tentative {tentative + 1}/3 échouée pour Gemini {platform} ({source_name}). Erreur : {e}")
+            if gemini_check_quota_error(e):
+                break
             if tentative < 2:
                 time.sleep(2)  # Pause avant de réessayer pour lisser le débit d'appels
 
@@ -5970,6 +6028,10 @@ async def chat_with_marabot(chat_req: ChatMessage):
         - Utilise des emojis pour rendre le texte agréable.
         """
         
+        # ⏸️ Gemini désactivé : message clair dans l'app au lieu d'une erreur
+        if not gemini_is_on():
+            return {"reply": "L'assistant Marabo IA fait une petite pause pour le moment. En attendant, utilise la recherche et les catégories de l'onglet Explorer pour trouver tes opportunités. 🔎"}
+
         # 4. On génère la réponse via la syntaxe officielle du nouveau SDK
         response = client.models.generate_content(
             model='gemini-2.5-flash',
@@ -5980,6 +6042,7 @@ async def chat_with_marabot(chat_req: ChatMessage):
 
     except Exception as e:
         print(f"❌ Erreur Marabot: {e}")
+        gemini_check_quota_error(e)
         return {"reply": "Oups, j'ai eu un petit bug dans mon circuit IA. Réessaie dans quelques instants ! 🤖"}
 
 
