@@ -2232,99 +2232,183 @@ def scrape_novojob():
 
 
 # ---------- SCRAPING SOCIUMJOB (Selenium) ----------
-def scrape_sociumjob():
-    url = "https://sociumjob.com/jobs"
-    items = []
-    driver = None
+# Le site a été refait (déc. 2026) : les anciennes balises `div[data-jid]` et
+# `h3.job-title` n'existent plus. Ce scraper ne dépend plus des classes CSS :
+# il repère chaque carte grâce au texte « Date de clôture : JJ/MM/AAAA »,
+# qui figure sur toutes les offres, puis lit le contenu de la carte.
+SOCIUM_URL = "https://sociumjob.com/jobs"
+_SOCIUM_DATE = re.compile(r"\b(\d{2}/\d{2}/\d{4})\b")
+_SOCIUM_CLOSE = re.compile(r"cl[ôo]ture\s*:?\s*(\d{2}/\d{2}/\d{4})", re.IGNORECASE)
+_SOCIUM_EXP = re.compile(r"^([<>≥≤]\s*)?\d+\s*(an|ans|mois)\b|^d[ée]butant", re.IGNORECASE)
+_SOCIUM_CONTRACTS = {
+    "cdi", "cdd", "stage", "stagiaire", "freelance", "intérim", "interim", "consultance",
+    "consultant", "alternance", "temps partiel", "temps plein", "bénévolat", "benevolat",
+}
+socium_last_error = None  # dernière erreur, renvoyée par /test-socium
 
+
+def _socium_load_html(url=SOCIUM_URL, wait_seconds=25):
+    """Ouvre la page dans Chrome, attend que les offres soient affichées,
+    fait défiler pour charger les cartes suivantes, et renvoie le HTML."""
+    from selenium.webdriver.support.ui import WebDriverWait
+
+    driver = get_driver()
     try:
-        # 1. On lance le navigateur virtuel
-        driver = get_driver()
-        print(f"🔄 Scraping SociumJob: {url}")
         driver.get(url)
-        
-        # 2. PAUSE : On attend que React/Next.js charge les offres d'emploi
-        time.sleep(5) 
-        
-        # 3. Récupération du code source
-        soup = BeautifulSoup(driver.page_source, "html.parser")
-        
-        # 🎯 NOUVEAU CIBLAGE : On cherche les div qui ont l'attribut "data-jid"
-        jobs_cards = soup.find_all("div", attrs={"data-jid": True})
-        
+        # On attend que le texte « clôture » apparaisse (au lieu d'une pause fixe)
+        try:
+            WebDriverWait(driver, wait_seconds).until(
+                lambda d: "clôture" in d.page_source.lower() or "cloture" in d.page_source.lower()
+            )
+        except Exception:
+            print("⚠️ SociumJob : aucune « Date de clôture » après attente, analyse quand même.")
+        # Défilement : certaines listes chargent les offres au fur et à mesure
+        last_height = 0
+        for _ in range(6):
+            driver.execute_script("window.scrollTo(0, document.body.scrollHeight);")
+            time.sleep(1.5)
+            height = driver.execute_script("return document.body.scrollHeight")
+            if height == last_height:
+                break
+            last_height = height
+        return driver.page_source, driver.current_url, driver.title
+    finally:
+        driver.quit()
+        print("🚪 Navigateur Selenium fermé (SociumJob).")
+
+
+def _socium_find_cards(soup):
+    """Renvoie un élément HTML par offre : le plus grand bloc qui contient
+    exactement une « Date de clôture »."""
+    cards, seen = [], set()
+    for text_node in soup.find_all(string=re.compile(r"cl[ôo]ture", re.IGNORECASE)):
+        el = text_node.parent
+        card = None
+        while el is not None and el.name not in ("body", "html", "[document]"):
+            if len(_SOCIUM_CLOSE.findall(el.get_text(" ", strip=True))) == 1:
+                card = el
+                el = el.parent
+            else:
+                break
+        if card is not None and id(card) not in seen:
+            seen.add(id(card))
+            cards.append(card)
+    return cards
+
+
+def _socium_parse_card(card, base_url):
+    """Extrait titre, entreprise, lieu, contrat, dates et lien d'une carte."""
+    text = card.get_text(" ", strip=True)
+    close = _SOCIUM_CLOSE.search(text)
+    if not close:
+        return None
+    date_end = close.group(1)
+    other_dates = [d for d in _SOCIUM_DATE.findall(text) if d != date_end]
+    date_start = other_dates[0] if other_dates else datetime.today().strftime("%d/%m/%Y")
+
+    lines = [s.strip() for s in card.stripped_strings if s.strip()]
+
+    # Titre : un titre HTML s'il existe, sinon la ligne la plus longue qui n'est ni une date ni une étiquette
+    title = None
+    heading = card.find(["h1", "h2", "h3", "h4", "h5"])
+    if heading:
+        title = heading.get_text(" ", strip=True)
+    if not title or len(title) < 4:
+        candidates = [
+            l for l in lines
+            if len(l) > 6 and not _SOCIUM_DATE.search(l) and "clôture" not in l.lower()
+            and l.lower() not in _SOCIUM_CONTRACTS and not _SOCIUM_EXP.match(l)
+        ]
+        title = max(candidates, key=len) if candidates else None
+    if not title:
+        return None
+    title = re.sub(r"\s+", " ", title).strip()
+
+    # Entreprise : la ligne juste avant le titre (on ignore l'initiale du logo, ex. « B »)
+    company = "Non spécifié"
+    if title in lines:
+        i = lines.index(title)
+        for prev in reversed(lines[:i]):
+            if len(prev) > 2:
+                company = prev
+                break
+
+    # Contrat, expérience, lieu (le lieu est la ligne juste avant l'expérience)
+    contract = next((l for l in lines if l.lower() in _SOCIUM_CONTRACTS), "")
+    location = "Côte d'Ivoire"
+    for i, l in enumerate(lines):
+        if _SOCIUM_EXP.match(l) and i > 0:
+            prev = lines[i - 1]
+            if prev.lower() not in _SOCIUM_CONTRACTS and not _SOCIUM_DATE.search(prev) and prev != title:
+                location = prev
+            break
+
+    # Lien vers l'offre : la carte elle-même, ou le premier lien qu'elle contient
+    link_tag = card if card.name == "a" and card.get("href") else card.find("a", href=True)
+    if link_tag is None:
+        link_tag = card.find_parent("a", href=True)
+    job_url = urljoin(base_url, link_tag["href"]) if link_tag else base_url
+
+    return {
+        "title": title, "company": company, "location": location, "contract": contract,
+        "date_start": date_start, "date_end": date_end, "url": job_url,
+    }
+
+
+def scrape_sociumjob():
+    global socium_last_error
+    socium_last_error = None
+    items = []
+    try:
+        print(f"🔄 Scraping SociumJob: {SOCIUM_URL}")
+        html, final_url, _ = _socium_load_html()
+        soup = BeautifulSoup(html, "html.parser")
+        cards = _socium_find_cards(soup)
+        print(f"🔎 SociumJob : {len(cards)} cartes repérées")
+
+        today = datetime.today().date()
         seen_urls = set()
-
-        for job in jobs_cards:
+        for card in cards:
             try:
-                # --- Extraction de l'URL via le slug ---
-                jid = job.get("data-jid")
-                if not jid:
+                job = _socium_parse_card(card, final_url)
+                if not job:
                     continue
-                    
-                job_url = f"https://sociumjob.com/jobs/{jid}"
-                
-                # Éviter les doublons
-                if job_url in seen_urls:
+                key = job["url"] if job["url"] != final_url else job["title"]
+                if key in seen_urls:
                     continue
-                seen_urls.add(job_url)
+                seen_urls.add(key)
 
-                # --- Extraction du Titre ---
-                title_tag = job.find("h3", class_="job-title")
-                title = title_tag.get_text(strip=True) if title_tag else None
-                
-                if not title or len(title) < 3:
-                    continue
-
-                # --- Extraction de la Localisation ---
-                # Dans ton HTML, la ville est dans un <p> avec la classe "truncate"
-                loc_tag = job.select_one("p.truncate")
-                location = loc_tag.get_text(strip=True) if loc_tag else "Côte d'Ivoire"
-
-                # --- Extraction de la Date ---
-                # Dans ton HTML, la date est dans une balise <time>
-                time_tag = job.find("time")
-                if time_tag:
-                    date_start = time_tag.get_text(strip=True) # Ex: 24/08/2024
-                else:
-                    date_start = datetime.today().strftime("%d/%m/%Y")
-
-                # Calcul de la date de fin (approximatif : on ajoute 30 jours à la date_start)
+                # On ignore les offres déjà clôturées
                 try:
-                    date_obj = datetime.strptime(date_start, "%d/%m/%Y")
-                    date_end = (date_obj + timedelta(days=30)).strftime("%d/%m/%Y")
-                except Exception:
-                    date_end = (datetime.today() + timedelta(days=30)).strftime("%d/%m/%Y")
+                    if datetime.strptime(job["date_end"], "%d/%m/%Y").date() < today:
+                        continue
+                except ValueError:
+                    pass
 
-                # --- Construction de l'objet ---
-                opp_id = str(generate_numeric_id(title, date_end))
                 source_name = "SociumJob"
-
-                # ✅ APPEL IMPORTANT : Notification Nouvelle Source
                 check_and_notify_new_source(source_name)
-                
-                items.append(build_opportunity(
-                    opp_id=opp_id,
-                    title=title,
-                    category="Emplois",
-                    source=source_name,
-                    date_start=date_start,
-                    date_end=date_end,
-                    url=job_url,
-                    badge_color="teal", 
-                    description=f"{title} - Poste basé à {location}."
-                ))
+                category = "Stages" if job["contract"].lower() in ("stage", "stagiaire", "alternance") else "Emplois"
+                details = " · ".join(x for x in [job["contract"], job["location"]] if x)
 
+                items.append(build_opportunity(
+                    opp_id=str(generate_numeric_id(job["title"], job["date_end"])),
+                    title=job["title"],
+                    category=category,
+                    source=source_name,
+                    date_start=job["date_start"],
+                    date_end=job["date_end"],
+                    url=job["url"],
+                    badge_color="teal",
+                    description=f"{job['title']} chez {job['company']} ({details}). Clôture le {job['date_end']}.",
+                ))
             except Exception as e_job:
                 print(f"⚠️ Erreur parsing job individuel SociumJob: {e_job}")
                 continue
 
     except Exception as e_main:
+        socium_last_error = f"{type(e_main).__name__}: {e_main}"
         print(f"❌ Erreur critique Selenium SociumJob: {e_main}")
-
-    finally:
-        if driver:
-            driver.quit()
-            print("🚪 Navigateur Selenium fermé (SociumJob).")
+        traceback.print_exc()
 
     return items
 
@@ -2332,25 +2416,45 @@ def scrape_sociumjob():
 # ---------- ROUTE DE TEST INDIVIDUEL ----------
 @app.get("/test-socium")
 def test_scrape_sociumjob_only():
-     print("🚀 Lancement du test unitaire pour SociumJob...")
-    
-     try:
-         # 1. On lance uniquement notre nouveau scraper
-         ops = scrape_sociumjob()
-        
-         # 2. On renvoie les données récupérées pour inspection visuelle
-         return {
-             "message": "Test SociumJob terminé",
-             "total_trouve": len(ops),
-             "donnees": ops # Tu verras exactement la structure des offres ici
-         }
-        
-     except Exception as e:
-         print(f"❌ Erreur lors du test : {e}")
-         return {
-             "message": "Erreur lors du scraping",
-             "erreur": str(e)
-         }
+    print("🚀 Lancement du test unitaire pour SociumJob...")
+    try:
+        ops = scrape_sociumjob()
+        return {
+            "message": "Test SociumJob terminé",
+            "total_trouve": len(ops),
+            "erreur": socium_last_error,
+            "donnees": ops,
+        }
+    except Exception as e:
+        print(f"❌ Erreur lors du test : {e}")
+        return {"message": "Erreur lors du scraping", "erreur": str(e)}
+
+
+# ---------- DIAGNOSTIC : que voit vraiment le serveur ? ----------
+@app.get("/debug-socium")
+def debug_sociumjob():
+    """Montre ce que Chrome récupère sur SociumJob, sans rien enregistrer.
+    À ouvrir dans /docs quand le scraper renvoie 0 résultat."""
+    try:
+        html, final_url, page_title = _socium_load_html()
+    except Exception as e:
+        return {"etape": "ouverture de la page", "erreur": f"{type(e).__name__}: {e}"}
+    soup = BeautifulSoup(html, "html.parser")
+    cards = _socium_find_cards(soup)
+    parsed = [_socium_parse_card(c, final_url) for c in cards[:5]]
+    links = [a["href"] for a in soup.find_all("a", href=True) if "job" in a["href"].lower() or "offre" in a["href"].lower()]
+    return {
+        "url_finale": final_url,
+        "titre_page": page_title,
+        "taille_html": len(html),
+        "mentions_cloture": len(re.findall(r"cl[ôo]ture", html, re.IGNORECASE)),
+        "anciennes_balises_data_jid": len(soup.find_all(attrs={"data-jid": True})),
+        "cartes_reperees": len(cards),
+        "apercu_5_premieres": parsed,
+        "liens_offres": links[:15],
+        "html_premiere_carte": str(cards[0])[:3000] if cards else None,
+        "debut_du_texte": soup.get_text(" ", strip=True)[:1500],
+    }
 
 
 
