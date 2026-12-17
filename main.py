@@ -2238,7 +2238,9 @@ def scrape_novojob():
 # qui figure sur toutes les offres, puis lit le contenu de la carte.
 SOCIUM_URL = "https://sociumjob.com/jobs"
 _SOCIUM_DATE = re.compile(r"\b(\d{2}/\d{2}/\d{4})\b")
-_SOCIUM_CLOSE = re.compile(r"cl[ôo]ture\s*:?\s*(\d{2}/\d{2}/\d{4})", re.IGNORECASE)
+# Le serveur Render reçoit la page en anglais (« Closing date ») : on accepte les deux langues.
+_SOCIUM_CLOSE = re.compile(r"(?:cl[ôo]ture|closing\s*date)\s*:?\s*(\d{2}/\d{2}/\d{4})", re.IGNORECASE)
+_SOCIUM_CLOSE_WORD = re.compile(r"cl[ôo]ture|closing\s*date", re.IGNORECASE)
 _SOCIUM_EXP = re.compile(r"^([<>≥≤]\s*)?\d+\s*(an|ans|mois)\b|^d[ée]butant", re.IGNORECASE)
 _SOCIUM_CONTRACTS = {
     "cdi", "cdd", "stage", "stagiaire", "freelance", "intérim", "interim", "consultance",
@@ -2258,10 +2260,10 @@ def _socium_load_html(url=SOCIUM_URL, wait_seconds=25):
         # On attend que le texte « clôture » apparaisse (au lieu d'une pause fixe)
         try:
             WebDriverWait(driver, wait_seconds).until(
-                lambda d: "clôture" in d.page_source.lower() or "cloture" in d.page_source.lower()
+                lambda d: _SOCIUM_CLOSE_WORD.search(d.page_source) is not None
             )
         except Exception:
-            print("⚠️ SociumJob : aucune « Date de clôture » après attente, analyse quand même.")
+            print("⚠️ SociumJob : aucune date de clôture après attente, analyse quand même.")
         # Défilement : certaines listes chargent les offres au fur et à mesure
         last_height = 0
         for _ in range(6):
@@ -2278,10 +2280,13 @@ def _socium_load_html(url=SOCIUM_URL, wait_seconds=25):
 
 
 def _socium_find_cards(soup):
-    """Renvoie un élément HTML par offre : le plus grand bloc qui contient
-    exactement une « Date de clôture »."""
+    """Renvoie un élément HTML par offre. D'abord les cartes `data-jid` du site,
+    sinon le plus grand bloc qui contient exactement une date de clôture."""
+    jid_cards = [c for c in soup.find_all(attrs={"data-jid": True}) if _SOCIUM_CLOSE.search(c.get_text(" ", strip=True))]
+    if jid_cards:
+        return jid_cards
     cards, seen = [], set()
-    for text_node in soup.find_all(string=re.compile(r"cl[ôo]ture", re.IGNORECASE)):
+    for text_node in soup.find_all(string=_SOCIUM_CLOSE_WORD):
         el = text_node.parent
         card = None
         while el is not None and el.name not in ("body", "html", "[document]"):
@@ -2308,30 +2313,21 @@ def _socium_parse_card(card, base_url):
 
     lines = [s.strip() for s in card.stripped_strings if s.strip()]
 
-    # Titre : un titre HTML s'il existe, sinon la ligne la plus longue qui n'est ni une date ni une étiquette
-    title = None
-    heading = card.find(["h1", "h2", "h3", "h4", "h5"])
-    if heading:
-        title = heading.get_text(" ", strip=True)
-    if not title or len(title) < 4:
-        candidates = [
-            l for l in lines
-            if len(l) > 6 and not _SOCIUM_DATE.search(l) and "clôture" not in l.lower()
-            and l.lower() not in _SOCIUM_CONTRACTS and not _SOCIUM_EXP.match(l)
-        ]
-        title = max(candidates, key=len) if candidates else None
+    # Ordre d'une carte SociumJob : [initiale du logo], ENTREPRISE, TITRE, contrat, secteur, lieu, expérience, dates.
+    def _is_label(l):
+        return (_SOCIUM_DATE.search(l) or _SOCIUM_CLOSE_WORD.search(l) or l.lower() in _SOCIUM_CONTRACTS
+                or _SOCIUM_EXP.match(l) or l.upper() in ("N/A", "NA"))
+    texts = [l for l in lines if len(l) > 2 and not _is_label(l)]
+    company, title = "Non spécifié", None
+    if len(texts) >= 2:
+        company, title = texts[0], texts[1]
+    else:
+        heading = card.find(["h1", "h2", "h3", "h4", "h5"])
+        title = heading.get_text(" ", strip=True) if heading else (texts[0] if texts else None)
     if not title:
         return None
     title = re.sub(r"\s+", " ", title).strip()
-
-    # Entreprise : la ligne juste avant le titre (on ignore l'initiale du logo, ex. « B »)
-    company = "Non spécifié"
-    if title in lines:
-        i = lines.index(title)
-        for prev in reversed(lines[:i]):
-            if len(prev) > 2:
-                company = prev
-                break
+    company = re.sub(r"\s+", " ", company).strip()
 
     # Contrat, expérience, lieu (le lieu est la ligne juste avant l'expérience)
     contract = next((l for l in lines if l.lower() in _SOCIUM_CONTRACTS), "")
@@ -2347,7 +2343,12 @@ def _socium_parse_card(card, base_url):
     link_tag = card if card.name == "a" and card.get("href") else card.find("a", href=True)
     if link_tag is None:
         link_tag = card.find_parent("a", href=True)
-    job_url = urljoin(base_url, link_tag["href"]) if link_tag else base_url
+    if link_tag:
+        job_url = urljoin(base_url, link_tag["href"])
+    elif card.get("data-jid"):
+        job_url = urljoin(base_url, "/jobs/" + card["data-jid"])
+    else:
+        job_url = base_url
 
     return {
         "title": title, "company": company, "location": location, "contract": contract,
@@ -2447,7 +2448,7 @@ def debug_sociumjob():
         "url_finale": final_url,
         "titre_page": page_title,
         "taille_html": len(html),
-        "mentions_cloture": len(re.findall(r"cl[ôo]ture", html, re.IGNORECASE)),
+        "mentions_cloture": len(_SOCIUM_CLOSE_WORD.findall(html)),
         "anciennes_balises_data_jid": len(soup.find_all(attrs={"data-jid": True})),
         "cartes_reperees": len(cards),
         "apercu_5_premieres": parsed,
